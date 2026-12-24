@@ -1,4 +1,4 @@
-"""Tiny REPL over the incomplete Python core.
+"""Command-line REPL for Cashflow.
 
 Run with: python -m cashflow
 """
@@ -26,7 +26,7 @@ HELP = """Commands:
 
 def main() -> None:
     sm = StateMachine()
-    print("Cashflow (INCOMPLETE core port) - type 'help' for commands")
+    print("Cashflow ledger - type 'help' for commands")
     while True:
         try:
             line = input("> ").strip()

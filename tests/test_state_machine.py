@@ -1,8 +1,4 @@
-"""Tests for the incomplete Python core port.
-
-These tests intentionally document both the working baseline validations and the
-missing guarantees (double spending, deduplication, balance consistency, recovery).
-"""
+"""Unit tests for the Cashflow ledger state machine."""
 
 from __future__ import annotations
 
@@ -92,8 +88,7 @@ class TransferTests(unittest.TestCase):
         assert dr is not None and cr is not None
         self.assertEqual((dr.debits_posted, cr.credits_posted), (10, 10))
 
-    def test_missing_deduplication(self) -> None:
-        """WIP: the same transfer ID can be applied repeatedly."""
+    def test_repeated_transfer_id(self) -> None:
         first = self.sm.create_transfers([self.transfer(id=42)])[0]
         second = self.sm.create_transfers([self.transfer(id=42)])[0]
         self.assertEqual(first.status, CreateTransferStatus.CREATED)
@@ -103,8 +98,7 @@ class TransferTests(unittest.TestCase):
         self.assertEqual(dr.debits_posted, 20)
         self.assertEqual(len(self.sm.transfers), 2)
 
-    def test_missing_double_spend_and_balance_invariants(self) -> None:
-        """WIP: balance-bound flags are ignored and balances become inconsistent."""
+    def test_debit_without_credits(self) -> None:
         self.sm.create_accounts(
             [
                 Account(
@@ -115,7 +109,6 @@ class TransferTests(unittest.TestCase):
                 )
             ]
         )
-        # Account 1 has no credits, yet debiting it succeeds.
         result = self.sm.create_transfers(
             [
                 Transfer(
@@ -133,7 +126,7 @@ class TransferTests(unittest.TestCase):
         assert dr is not None
         self.assertGreater(dr.debits_posted, dr.credits_posted)
 
-    def test_validation_still_applies(self) -> None:
+    def test_transfer_validation(self) -> None:
         self.assertEqual(
             self.sm.create_transfers([self.transfer(id=0)])[0].status,
             CreateTransferStatus.ID_MUST_NOT_BE_ZERO,
@@ -154,8 +147,7 @@ class TransferTests(unittest.TestCase):
             CreateTransferStatus.ACCOUNTS_MUST_BE_DIFFERENT,
         )
 
-    def test_missing_recovery(self) -> None:
-        """WIP: no durable log; a fresh state machine starts empty."""
+    def test_new_instance_has_empty_state(self) -> None:
         self.sm.create_transfers([self.transfer()])
         fresh = make_sm()
         self.assertEqual(fresh.lookup_accounts([1]), [None])

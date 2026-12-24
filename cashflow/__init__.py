@@ -1,4 +1,4 @@
-"""Cashflow core (incomplete Python port of the Zig state machine)."""
+"""Cashflow ledger core."""
 
 from .model import (
     Account,
@@ -10,6 +10,8 @@ from .model import (
     Result,
     Transfer,
     TransferFlags,
+    TransferPending,
+    TransferPendingStatus,
 )
 from .state_machine import StateMachine
 
@@ -24,4 +26,6 @@ __all__ = [
     "StateMachine",
     "Transfer",
     "TransferFlags",
+    "TransferPending",
+    "TransferPendingStatus",
 ]

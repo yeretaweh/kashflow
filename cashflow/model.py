@@ -1,7 +1,7 @@
-"""Data model ported from `src/tigerbeetle.zig`.
+"""Account, transfer, flag, balance, and status types for Cashflow.
 
-Integer widths from Zig (`u128`, `u64`, `u32`, `u16`) are enforced on construction so
-the Python types behave like the fixed-width `extern struct` fields they replace.
+Integer widths (`u128`, `u64`, `u32`, `u16`) are enforced on construction so values stay
+within their declared ranges.
 """
 
 from __future__ import annotations
@@ -27,7 +27,7 @@ def _check_uint(value: int, bits: int, name: str) -> int:
 
 
 class CreateAccountStatus(IntEnum):
-    """Numeric values match Zig's `tb.CreateAccountStatus`."""
+    """Status codes returned by account creation."""
 
     DEPRECATED_OK = 0
     LINKED_EVENT_FAILED = 1
@@ -60,7 +60,7 @@ class CreateAccountStatus(IntEnum):
 
 
 class CreateTransferStatus(IntEnum):
-    """Numeric values match Zig's `tb.CreateTransferStatus`."""
+    """Status codes returned by transfer creation."""
 
     DEPRECATED_OK = 0
     LINKED_EVENT_FAILED = 1
@@ -241,6 +241,18 @@ class Account:
         _check_uint(self.code, 16, "code")
         _check_uint(self.timestamp, 64, "timestamp")
 
+    def debits_exceed_credits(self, amount: int) -> bool:
+        return (
+            self.flags.debits_must_not_exceed_credits
+            and self.debits_pending + self.debits_posted + amount > self.credits_posted
+        )
+
+    def credits_exceed_debits(self, amount: int) -> bool:
+        return (
+            self.flags.credits_must_not_exceed_debits
+            and self.credits_pending + self.credits_posted + amount > self.debits_posted
+        )
+
     def copy(self) -> Account:
         return Account(**vars(self))
 
@@ -279,8 +291,21 @@ class Transfer:
         _check_uint(self.timestamp, 64, "timestamp")
 
     def timeout_ns(self) -> int:
-        """Mirrors `tb.Transfer.timeout_ns`."""
         return self.timeout * NS_PER_SECOND
+
+
+class TransferPendingStatus(IntEnum):
+    NONE = 0
+    PENDING = 1
+    POSTED = 2
+    VOIDED = 3
+    EXPIRED = 4
+
+
+@dataclass
+class TransferPending:
+    timestamp: int
+    status: TransferPendingStatus
 
 
 @dataclass(frozen=True)
@@ -300,11 +325,12 @@ class AccountEvent:
     amount: int
     transfer_id: int
     transfer_flags: TransferFlags
+    pending_status: TransferPendingStatus = TransferPendingStatus.NONE
 
 
 @dataclass(frozen=True)
 class Result:
-    """Equivalent of Zig's `Create*StatusUnion`: a status plus an optional timestamp."""
+    """Result of an account or transfer operation: a status plus an optional timestamp."""
 
     status: int
     timestamp: int = 0

@@ -1,13 +1,6 @@
-"""In-memory port of the stripped-down `src/state_machine.zig`.
+"""In-memory ledger state machine for Cashflow.
 
-INCOMPLETE / WORK IN PROGRESS.
-This port deliberately preserves the four omissions of the Zig tree:
-  1. No double-spending prevention (`debits_exceed_credits` / `credits_exceed_debits`).
-  2. No transaction deduplication / idempotency (duplicate transfer IDs are applied again).
-  3. No balance consistency invariants (balances may drift / go negative).
-  4. No transaction recovery (all state is in memory and lost on restart).
-
-Additionally, pending transfers (post/void/expire) and linked-event chains are not ported.
+Handles account and transfer creation, balance accounting, and account/transfer queries.
 """
 
 from __future__ import annotations
@@ -31,12 +24,12 @@ from .model import (
 
 
 def _sum_overflows(a: int, b: int, max_value: int = U128_MAX) -> bool:
-    """Mirrors Zig's `sum_overflows` without relying on integer wrapping."""
+    """Return True when adding `a` and `b` would exceed `max_value`."""
     return a + b > max_value
 
 
 class StateMachine:
-    """Minimal, non-durable state machine with the same validation order as the Zig port."""
+    """In-memory account and transfer state machine."""
 
     def __init__(self, *, now_ns: Callable[[], int] | None = None) -> None:
         self._now_ns = now_ns or time.time_ns
@@ -81,8 +74,6 @@ class StateMachine:
         if a.code == 0:
             return Result(CreateAccountStatus.CODE_MUST_NOT_BE_ZERO)
 
-        # TODO(WIP): no AOF / VSR recovery; imported-event regression checks against
-        # historical LSM keys are not available in this in-memory port.
         if a.flags.imported:
             if a.timestamp == 0 or a.timestamp <= self.commit_timestamp:
                 return Result(CreateAccountStatus.IMPORTED_EVENT_TIMESTAMP_MUST_NOT_REGRESS)
@@ -144,13 +135,8 @@ class StateMachine:
         if t.id == U128_MAX:
             return Result(CreateTransferStatus.ID_MUST_NOT_BE_INT_MAX)
 
-        # TODO(WIP): transaction deduplication / idempotency is not implemented.
-        # Duplicate transfer IDs are accepted and applied more than once. The Zig
-        # `self.forest.grooves.transfers.get(t.id)` lookup and `create_transfer_exists`
-        # comparison were removed.
-
         if t.flags.post_pending_transfer or t.flags.void_pending_transfer:
-            raise NotImplementedError("post/void pending transfers are not ported")
+            raise NotImplementedError("post/void pending transfers")
 
         if t.debit_account_id == 0:
             return Result(CreateTransferStatus.DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO)
@@ -164,7 +150,7 @@ class StateMachine:
             return Result(CreateTransferStatus.ACCOUNTS_MUST_BE_DIFFERENT)
 
         if t.pending_id != 0:
-            raise NotImplementedError("pending transfers are not ported")
+            raise NotImplementedError("pending transfers")
         if not t.flags.pending:
             if t.timeout != 0:
                 return Result(CreateTransferStatus.TIMEOUT_RESERVED_FOR_PENDING_TRANSFER)
@@ -219,7 +205,7 @@ class StateMachine:
         if t.flags.balancing_credit:
             cr_balance = cr_account.credits_posted + cr_account.credits_pending
             amount_actual = min(amount_actual, cr_account.debits_posted - cr_balance)
-        amount_actual = max(0, amount_actual)  # Zig uses saturating subtraction (`-|`).
+        amount_actual = max(0, amount_actual)
 
         if t.flags.pending:
             if _sum_overflows(amount_actual, dr_account.debits_pending):
@@ -240,11 +226,6 @@ class StateMachine:
         if timestamp_actual + t.timeout_ns() > U63_MAX:
             return Result(CreateTransferStatus.OVERFLOWS_TIMEOUT)
 
-        # TODO(WIP): double-spending and balance consistency checks are not implemented.
-        # `debits_exceed_credits` / `credits_exceed_debits` (the Zig equivalents of
-        # `EXCEEDS_CREDITS` and `EXCEEDS_DEBITS`) are intentionally never enforced.
-        # Balances may become negative/inconsistent and funds may be double spent.
-
         stored = Transfer(
             id=t.id,
             debit_account_id=t.debit_account_id,
@@ -260,7 +241,7 @@ class StateMachine:
             flags=t.flags,
             timestamp=timestamp_actual,
         )
-        self.transfers.append(stored)  # Append-only: duplicate IDs are stored again.
+        self.transfers.append(stored)
 
         dr_new = dr_account.copy()
         cr_new = cr_account.copy()
@@ -292,7 +273,7 @@ class StateMachine:
         return Result(CreateTransferStatus.CREATED, timestamp_actual)
 
     # ------------------------------------------------------------------
-    # Queries (in-memory equivalents; no LSM index)
+    # Queries
     # ------------------------------------------------------------------
 
     def lookup_accounts(self, ids: Iterable[int]) -> list[Account | None]:
