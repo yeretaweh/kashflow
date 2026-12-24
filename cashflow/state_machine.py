@@ -1,6 +1,7 @@
 """In-memory ledger state machine for Cashflow.
 
-Handles account and transfer creation, balance accounting, and account/transfer queries.
+Handles account and transfer creation, idempotency, balance-bound flags, pending
+transfers (post/void/expire), and account/transfer queries.
 """
 
 from __future__ import annotations
@@ -20,6 +21,14 @@ from .model import (
     Result,
     Transfer,
     TransferFlags,
+    TransferPending,
+    TransferPendingStatus,
+)
+
+_EXISTS_STATUSES = frozenset(
+    status
+    for status in CreateTransferStatus
+    if status.name == "EXISTS" or status.name.startswith("EXISTS_WITH_DIFFERENT_")
 )
 
 
@@ -35,6 +44,9 @@ class StateMachine:
         self._now_ns = now_ns or time.time_ns
         self.accounts: dict[int, Account] = {}
         self.transfers: list[Transfer] = []
+        self.transfers_by_id: dict[int, Transfer] = {}
+        self.failed_transfer_ids: set[int] = set()
+        self.pending_transfers: dict[int, TransferPending] = {}
         self.account_events: list[AccountEvent] = []
         self.commit_timestamp: int = 0
 
@@ -122,7 +134,13 @@ class StateMachine:
     # ------------------------------------------------------------------
 
     def create_transfers(self, batch: Iterable[Transfer]) -> list[Result]:
-        return [self._create_transfer(transfer) for transfer in batch]
+        results = []
+        for transfer in batch:
+            result = self._create_transfer(transfer)
+            if not result.created and result.status not in _EXISTS_STATUSES:
+                self.failed_transfer_ids.add(transfer.id)
+            results.append(result)
+        return results
 
     def _create_transfer(self, t: Transfer) -> Result:
         timestamp_event = self._next_timestamp()
@@ -135,8 +153,13 @@ class StateMachine:
         if t.id == U128_MAX:
             return Result(CreateTransferStatus.ID_MUST_NOT_BE_INT_MAX)
 
+        if (existing := self.transfers_by_id.get(t.id)) is not None:
+            return self._create_transfer_exists(t, existing)
+        if t.id in self.failed_transfer_ids:
+            return Result(CreateTransferStatus.ID_ALREADY_FAILED)
+
         if t.flags.post_pending_transfer or t.flags.void_pending_transfer:
-            raise NotImplementedError("post/void pending transfers")
+            return self._post_or_void_pending_transfer(t)
 
         if t.debit_account_id == 0:
             return Result(CreateTransferStatus.DEBIT_ACCOUNT_ID_MUST_NOT_BE_ZERO)
@@ -150,7 +173,7 @@ class StateMachine:
             return Result(CreateTransferStatus.ACCOUNTS_MUST_BE_DIFFERENT)
 
         if t.pending_id != 0:
-            raise NotImplementedError("pending transfers")
+            return Result(CreateTransferStatus.PENDING_ID_MUST_BE_ZERO)
         if not t.flags.pending:
             if t.timeout != 0:
                 return Result(CreateTransferStatus.TIMEOUT_RESERVED_FOR_PENDING_TRANSFER)
@@ -226,36 +249,32 @@ class StateMachine:
         if timestamp_actual + t.timeout_ns() > U63_MAX:
             return Result(CreateTransferStatus.OVERFLOWS_TIMEOUT)
 
-        stored = Transfer(
-            id=t.id,
-            debit_account_id=t.debit_account_id,
-            credit_account_id=t.credit_account_id,
-            amount=amount_actual,
-            ledger=t.ledger,
-            code=t.code,
-            pending_id=t.pending_id,
-            user_data_128=t.user_data_128,
-            user_data_64=t.user_data_64,
-            user_data_32=t.user_data_32,
-            timeout=t.timeout,
-            flags=t.flags,
-            timestamp=timestamp_actual,
-        )
+        if dr_account.debits_exceed_credits(amount_actual):
+            return Result(CreateTransferStatus.EXCEEDS_CREDITS)
+        if cr_account.credits_exceed_debits(amount_actual):
+            return Result(CreateTransferStatus.EXCEEDS_DEBITS)
+
+        stored = replace(t, amount=amount_actual, timestamp=timestamp_actual)
         self.transfers.append(stored)
+        self.transfers_by_id[stored.id] = stored
 
         dr_new = dr_account.copy()
         cr_new = cr_account.copy()
+        pending_status = TransferPendingStatus.NONE
         if t.flags.pending:
             dr_new.debits_pending += amount_actual
             cr_new.credits_pending += amount_actual
+            pending_status = TransferPendingStatus.PENDING
+            self.pending_transfers[stored.id] = TransferPending(timestamp_actual, pending_status)
         else:
             dr_new.debits_posted += amount_actual
             cr_new.credits_posted += amount_actual
 
-        if t.flags.closing_debit:
-            dr_new.flags = replace(dr_new.flags, closed=True)
-        if t.flags.closing_credit:
-            cr_new.flags = replace(cr_new.flags, closed=True)
+        if not t.flags.pending and (t.flags.closing_debit or t.flags.closing_credit):
+            if t.flags.closing_debit:
+                dr_new.flags = replace(dr_new.flags, closed=True)
+            if t.flags.closing_credit:
+                cr_new.flags = replace(cr_new.flags, closed=True)
 
         self.accounts[dr_account.id] = dr_new
         self.accounts[cr_account.id] = cr_new
@@ -265,12 +284,212 @@ class StateMachine:
                 debit_account_id=dr_account.id,
                 credit_account_id=cr_account.id,
                 amount=amount_actual,
-                transfer_id=t.id,
-                transfer_flags=t.flags,
+                transfer_id=stored.id,
+                transfer_flags=stored.flags,
+                pending_status=pending_status,
             )
         )
         self.commit_timestamp = timestamp_actual
+        self._verify_balance_consistency(t.ledger)
         return Result(CreateTransferStatus.CREATED, timestamp_actual)
+
+    def _create_transfer_exists(self, t: Transfer, e: Transfer) -> Result:
+        if t.flags != e.flags:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_FLAGS)
+        if t.pending_id != e.pending_id:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_PENDING_ID)
+        if t.timeout != e.timeout:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_TIMEOUT)
+
+        if t.flags.post_pending_transfer or t.flags.void_pending_transfer:
+            pending = self.transfers_by_id.get(t.pending_id)
+            if pending is None:
+                return Result(CreateTransferStatus.PENDING_TRANSFER_NOT_FOUND)
+            if t.debit_account_id != e.debit_account_id or t.debit_account_id != pending.debit_account_id:
+                return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID)
+            if t.credit_account_id != e.credit_account_id or t.credit_account_id != pending.credit_account_id:
+                return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID)
+            t_amount = pending.amount if t.flags.post_pending_transfer and t.amount == 0 else t.amount
+            if t_amount != e.amount:
+                return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_AMOUNT)
+        else:
+            if t.debit_account_id != e.debit_account_id:
+                return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_DEBIT_ACCOUNT_ID)
+            if t.credit_account_id != e.credit_account_id:
+                return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_CREDIT_ACCOUNT_ID)
+            if t.flags.balancing_debit or t.flags.balancing_credit:
+                if t.amount < e.amount:
+                    return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_AMOUNT)
+            elif t.amount != e.amount:
+                return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_AMOUNT)
+
+        if t.user_data_128 != e.user_data_128:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_USER_DATA_128)
+        if t.user_data_64 != e.user_data_64:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_USER_DATA_64)
+        if t.user_data_32 != e.user_data_32:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_USER_DATA_32)
+        if t.ledger != e.ledger:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_LEDGER)
+        if t.code != e.code:
+            return Result(CreateTransferStatus.EXISTS_WITH_DIFFERENT_CODE)
+        return Result(CreateTransferStatus.EXISTS, e.timestamp)
+
+    # ------------------------------------------------------------------
+    # Pending transfers
+    # ------------------------------------------------------------------
+
+    def _post_or_void_pending_transfer(self, t: Transfer) -> Result:
+        if t.flags.post_pending_transfer and t.flags.void_pending_transfer:
+            return Result(CreateTransferStatus.FLAGS_ARE_MUTUALLY_EXCLUSIVE)
+        if t.flags.pending or t.flags.balancing_debit or t.flags.balancing_credit or t.flags.imported:
+            return Result(CreateTransferStatus.FLAGS_ARE_MUTUALLY_EXCLUSIVE)
+        if t.timeout != 0:
+            return Result(CreateTransferStatus.TIMEOUT_RESERVED_FOR_PENDING_TRANSFER)
+        if t.pending_id == 0:
+            return Result(CreateTransferStatus.PENDING_ID_MUST_NOT_BE_ZERO)
+        if t.pending_id == U128_MAX:
+            return Result(CreateTransferStatus.PENDING_ID_MUST_NOT_BE_INT_MAX)
+        if t.pending_id == t.id:
+            return Result(CreateTransferStatus.PENDING_ID_MUST_BE_DIFFERENT)
+
+        pending = self.transfers_by_id.get(t.pending_id)
+        if pending is None:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_NOT_FOUND)
+        entry = self.pending_transfers.get(pending.id)
+        if entry is None or entry.status == TransferPendingStatus.NONE:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_NOT_PENDING)
+        if entry.status == TransferPendingStatus.POSTED:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_ALREADY_POSTED)
+        if entry.status == TransferPendingStatus.VOIDED:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_ALREADY_VOIDED)
+        if entry.status == TransferPendingStatus.EXPIRED:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_EXPIRED)
+
+        if t.debit_account_id != pending.debit_account_id:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_HAS_DIFFERENT_DEBIT_ACCOUNT_ID)
+        if t.credit_account_id != pending.credit_account_id:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_HAS_DIFFERENT_CREDIT_ACCOUNT_ID)
+        if t.ledger != pending.ledger:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_HAS_DIFFERENT_LEDGER)
+        if t.code != pending.code:
+            return Result(CreateTransferStatus.PENDING_TRANSFER_HAS_DIFFERENT_CODE)
+
+        if t.ledger == 0:
+            return Result(CreateTransferStatus.LEDGER_MUST_NOT_BE_ZERO)
+        if t.code == 0:
+            return Result(CreateTransferStatus.CODE_MUST_NOT_BE_ZERO)
+        if t.flags.closing_debit or t.flags.closing_credit:
+            return Result(CreateTransferStatus.CLOSING_TRANSFER_MUST_BE_PENDING)
+
+        if t.flags.void_pending_transfer:
+            if t.amount != 0:
+                return Result(CreateTransferStatus.PENDING_TRANSFER_HAS_DIFFERENT_AMOUNT)
+            amount_actual = 0
+        else:
+            amount_actual = pending.amount if t.amount == 0 else t.amount
+            if amount_actual > pending.amount:
+                return Result(CreateTransferStatus.EXCEEDS_PENDING_TRANSFER_AMOUNT)
+
+        timestamp_actual = self._next_timestamp()
+        dr_account = self.accounts[pending.debit_account_id]
+        cr_account = self.accounts[pending.credit_account_id]
+        if dr_account.flags.closed:
+            return Result(CreateTransferStatus.DEBIT_ACCOUNT_ALREADY_CLOSED)
+        if cr_account.flags.closed:
+            return Result(CreateTransferStatus.CREDIT_ACCOUNT_ALREADY_CLOSED)
+
+        dr_new = dr_account.copy()
+        cr_new = cr_account.copy()
+        dr_new.debits_pending -= pending.amount
+        cr_new.credits_pending -= pending.amount
+        if t.flags.post_pending_transfer:
+            if _sum_overflows(amount_actual, dr_new.debits_posted):
+                return Result(CreateTransferStatus.OVERFLOWS_DEBITS_POSTED)
+            if _sum_overflows(amount_actual, cr_new.credits_posted):
+                return Result(CreateTransferStatus.OVERFLOWS_CREDITS_POSTED)
+            dr_new.debits_posted += amount_actual
+            cr_new.credits_posted += amount_actual
+
+        if dr_new.debits_exceed_credits(0):
+            return Result(CreateTransferStatus.EXCEEDS_CREDITS)
+        if cr_new.credits_exceed_debits(0):
+            return Result(CreateTransferStatus.EXCEEDS_DEBITS)
+
+        if t.flags.post_pending_transfer:
+            pending_status = TransferPendingStatus.POSTED
+        else:
+            pending_status = TransferPendingStatus.VOIDED
+        entry.timestamp = timestamp_actual
+        entry.status = pending_status
+
+        if pending.flags.closing_debit:
+            dr_new.flags = replace(dr_new.flags, closed=True)
+        if pending.flags.closing_credit:
+            cr_new.flags = replace(cr_new.flags, closed=True)
+
+        stored = replace(t, amount=amount_actual, timestamp=timestamp_actual)
+        self.transfers.append(stored)
+        self.transfers_by_id[stored.id] = stored
+        self.accounts[dr_account.id] = dr_new
+        self.accounts[cr_account.id] = cr_new
+        self.account_events.append(
+            AccountEvent(
+                timestamp=timestamp_actual,
+                debit_account_id=dr_account.id,
+                credit_account_id=cr_account.id,
+                amount=amount_actual,
+                transfer_id=stored.id,
+                transfer_flags=stored.flags,
+                pending_status=pending_status,
+            )
+        )
+        self.commit_timestamp = timestamp_actual
+        self._verify_balance_consistency(pending.ledger)
+        return Result(CreateTransferStatus.CREATED, timestamp_actual)
+
+    def expire_pending_transfers(self, *, now_ns: int | None = None) -> int:
+        """Expire pending transfers whose timeout has elapsed. Returns the number expired."""
+        now = now_ns if now_ns is not None else self._now_ns()
+        expired = [
+            (transfer_id, entry)
+            for transfer_id, entry in self.pending_transfers.items()
+            if entry.status == TransferPendingStatus.PENDING
+            and (transfer := self.transfers_by_id[transfer_id]).timeout > 0
+            and transfer.timestamp + transfer.timeout_ns() <= now
+        ]
+        for transfer_id, entry in sorted(expired, key=lambda item: item[1].timestamp):
+            transfer = self.transfers_by_id[transfer_id]
+            dr_account = self.accounts[transfer.debit_account_id]
+            cr_account = self.accounts[transfer.credit_account_id]
+            dr_new = dr_account.copy()
+            cr_new = cr_account.copy()
+            dr_new.debits_pending -= transfer.amount
+            cr_new.credits_pending -= transfer.amount
+            if transfer.flags.closing_debit:
+                dr_new.flags = replace(dr_new.flags, closed=True)
+            if transfer.flags.closing_credit:
+                cr_new.flags = replace(cr_new.flags, closed=True)
+
+            timestamp = self._next_timestamp()
+            entry.timestamp = timestamp
+            entry.status = TransferPendingStatus.EXPIRED
+            self.accounts[dr_account.id] = dr_new
+            self.accounts[cr_account.id] = cr_new
+            self.account_events.append(
+                AccountEvent(
+                    timestamp=timestamp,
+                    debit_account_id=dr_account.id,
+                    credit_account_id=cr_account.id,
+                    amount=transfer.amount,
+                    transfer_id=transfer.id,
+                    transfer_flags=transfer.flags,
+                    pending_status=TransferPendingStatus.EXPIRED,
+                )
+            )
+            self.commit_timestamp = timestamp
+            self._verify_balance_consistency(transfer.ledger)
+        return len(expired)
 
     # ------------------------------------------------------------------
     # Queries
@@ -278,6 +497,9 @@ class StateMachine:
 
     def lookup_accounts(self, ids: Iterable[int]) -> list[Account | None]:
         return [self.accounts.get(account_id) for account_id in ids]
+
+    def lookup_transfers(self, ids: Iterable[int]) -> list[Transfer | None]:
+        return [self.transfers_by_id.get(transfer_id) for transfer_id in ids]
 
     def get_account_balances(self, account_id: int) -> AccountBalance | None:
         account = self.accounts.get(account_id)
@@ -298,6 +520,22 @@ class StateMachine:
             if transfer.debit_account_id == account_id
             or transfer.credit_account_id == account_id
         ]
+
+    def _verify_balance_consistency(self, ledger: int) -> None:
+        debit_total = 0
+        credit_total = 0
+        for account in self.accounts.values():
+            if account.ledger != ledger:
+                continue
+            assert min(
+                account.debits_pending,
+                account.debits_posted,
+                account.credits_pending,
+                account.credits_posted,
+            ) >= 0
+            debit_total += account.debits_pending + account.debits_posted
+            credit_total += account.credits_pending + account.credits_posted
+        assert debit_total == credit_total
 
     def _next_timestamp(self) -> int:
         timestamp = self._now_ns()

@@ -4,12 +4,28 @@ Cashflow is a lightweight Python ledger library for creating accounts, recording
 and querying balances. State is held in memory with fixed-width integer validation on all
 account and transfer fields.
 
+## Features
+
+- **Accounts and transfers** with `u128`/`u64`/`u32`/`u16` range checks and 16-bit flag
+  conversion.
+- **Idempotency**: resubmitting a transfer ID returns `EXISTS` (or an
+  `EXISTS_WITH_DIFFERENT_*` status if fields differ); previously failed IDs return
+  `ID_ALREADY_FAILED`.
+- **Balance-bound flags**: `debits_must_not_exceed_credits` and
+  `credits_must_not_exceed_debits` reject transfers with `EXCEEDS_CREDITS` /
+  `EXCEEDS_DEBITS`.
+- **Double-entry balance consistency**: pending and posted debit/credit totals are kept
+  balanced per ledger and verified after every committed transfer.
+- **Pending transfers**: create with `flags.pending` and optional `timeout` (seconds), then
+  resolve with `post_pending_transfer`, `void_pending_transfer`, or
+  `expire_pending_transfers()`.
+
 ## Layout
 
 | Path | Description |
 |---|---|
-| `cashflow/model.py` | `Account`, `Transfer`, `AccountFlags`, `TransferFlags`, `AccountBalance`, `AccountEvent`, `CreateAccountStatus`, `CreateTransferStatus`, `Result` |
-| `cashflow/state_machine.py` | `StateMachine`: account/transfer creation and queries |
+| `cashflow/model.py` | `Account`, `Transfer`, `AccountFlags`, `TransferFlags`, `AccountBalance`, `AccountEvent`, `TransferPending`, `TransferPendingStatus`, `CreateAccountStatus`, `CreateTransferStatus`, `Result` |
+| `cashflow/state_machine.py` | `StateMachine`: account/transfer creation, idempotency, pending transfers, queries |
 | `cashflow/__main__.py` | Command-line REPL |
 | `tests/test_state_machine.py` | Unit tests |
 
@@ -20,7 +36,8 @@ from cashflow import Account, StateMachine, Transfer
 
 sm = StateMachine()
 sm.create_accounts([
-    Account(id=1, ledger=700, code=10),
+    Account(id=1, ledger=700, code=10,
+            flags=AccountFlags(debits_must_not_exceed_credits=True)),
     Account(id=2, ledger=700, code=10),
 ])
 result = sm.create_transfers([
@@ -31,10 +48,6 @@ result = sm.create_transfers([
 print(result.status, result.timestamp)
 print(sm.get_account_balances(1))
 ```
-
-Integer fields are checked against their declared widths (`u128`, `u64`, `u32`, `u16`) on
-construction. `AccountFlags` and `TransferFlags` support conversion to and from their
-16-bit representation.
 
 ## REPL
 

@@ -12,6 +12,7 @@ from cashflow import (
     StateMachine,
     Transfer,
     TransferFlags,
+    TransferPendingStatus,
 )
 
 
@@ -71,7 +72,7 @@ class TransferTests(unittest.TestCase):
             [Account(id=1, ledger=700, code=10), Account(id=2, ledger=700, code=10)]
         )
 
-    def transfer(self, *, id: int = 1, amount: int = 10) -> Transfer:
+    def transfer(self, *, id: int = 1, amount: int = 10, **kwargs: object) -> Transfer:
         return Transfer(
             id=id,
             debit_account_id=1,
@@ -79,7 +80,21 @@ class TransferTests(unittest.TestCase):
             amount=amount,
             ledger=700,
             code=10,
+            **kwargs,
         )
+
+    def assert_balanced(self, ledger: int = 700) -> None:
+        debits = sum(
+            a.debits_pending + a.debits_posted
+            for a in self.sm.accounts.values()
+            if a.ledger == ledger
+        )
+        credits = sum(
+            a.credits_pending + a.credits_posted
+            for a in self.sm.accounts.values()
+            if a.ledger == ledger
+        )
+        self.assertEqual(debits, credits)
 
     def test_normal_transfer(self) -> None:
         result = self.sm.create_transfers([self.transfer()])[0]
@@ -87,18 +102,42 @@ class TransferTests(unittest.TestCase):
         dr, cr = self.sm.lookup_accounts([1, 2])
         assert dr is not None and cr is not None
         self.assertEqual((dr.debits_posted, cr.credits_posted), (10, 10))
+        self.assert_balanced()
 
-    def test_repeated_transfer_id(self) -> None:
+    def test_idempotent_retry(self) -> None:
         first = self.sm.create_transfers([self.transfer(id=42)])[0]
         second = self.sm.create_transfers([self.transfer(id=42)])[0]
         self.assertEqual(first.status, CreateTransferStatus.CREATED)
-        self.assertEqual(second.status, CreateTransferStatus.CREATED)
+        self.assertEqual(second.status, CreateTransferStatus.EXISTS)
+        self.assertEqual(second.timestamp, first.timestamp)
         dr = self.sm.lookup_accounts([1])[0]
         assert dr is not None
-        self.assertEqual(dr.debits_posted, 20)
-        self.assertEqual(len(self.sm.transfers), 2)
+        self.assertEqual(dr.debits_posted, 10)
+        self.assertEqual(len(self.sm.transfers), 1)
 
-    def test_debit_without_credits(self) -> None:
+    def test_exists_with_different_amount(self) -> None:
+        self.sm.create_transfers([self.transfer(id=42, amount=10)])
+        result = self.sm.create_transfers([self.transfer(id=42, amount=20)])[0]
+        self.assertEqual(result.status, CreateTransferStatus.EXISTS_WITH_DIFFERENT_AMOUNT)
+
+    def test_id_already_failed(self) -> None:
+        first = self.sm.create_transfers(
+            [
+                Transfer(
+                    id=99,
+                    debit_account_id=999,
+                    credit_account_id=2,
+                    amount=10,
+                    ledger=700,
+                    code=10,
+                )
+            ]
+        )[0]
+        self.assertEqual(first.status, CreateTransferStatus.DEBIT_ACCOUNT_NOT_FOUND)
+        second = self.sm.create_transfers([self.transfer(id=99)])[0]
+        self.assertEqual(second.status, CreateTransferStatus.ID_ALREADY_FAILED)
+
+    def test_debits_exceed_credits(self) -> None:
         self.sm.create_accounts(
             [
                 Account(
@@ -109,22 +148,158 @@ class TransferTests(unittest.TestCase):
                 )
             ]
         )
-        result = self.sm.create_transfers(
+        self.sm.create_transfers(
+            [Transfer(id=1, debit_account_id=1, credit_account_id=3, amount=20, ledger=700, code=10)]
+        )
+        rejected = self.sm.create_transfers(
+            [Transfer(id=2, debit_account_id=3, credit_account_id=1, amount=30, ledger=700, code=10)]
+        )[0]
+        self.assertEqual(rejected.status, CreateTransferStatus.EXCEEDS_CREDITS)
+        accepted = self.sm.create_transfers(
+            [Transfer(id=3, debit_account_id=3, credit_account_id=1, amount=10, ledger=700, code=10)]
+        )[0]
+        self.assertEqual(accepted.status, CreateTransferStatus.CREATED)
+        self.assert_balanced()
+
+    def test_credits_exceed_debits(self) -> None:
+        self.sm.create_accounts(
             [
-                Transfer(
-                    id=1,
-                    debit_account_id=1,
-                    credit_account_id=3,
-                    amount=100,
+                Account(
+                    id=3,
                     ledger=700,
                     code=10,
+                    flags=AccountFlags(credits_must_not_exceed_debits=True),
+                )
+            ]
+        )
+        self.sm.create_transfers(
+            [Transfer(id=1, debit_account_id=3, credit_account_id=1, amount=10, ledger=700, code=10)]
+        )
+        rejected = self.sm.create_transfers(
+            [Transfer(id=2, debit_account_id=1, credit_account_id=3, amount=30, ledger=700, code=10)]
+        )[0]
+        self.assertEqual(rejected.status, CreateTransferStatus.EXCEEDS_DEBITS)
+        self.assert_balanced()
+
+    def test_pending_post_full(self) -> None:
+        pending = self.sm.create_transfers(
+            [self.transfer(id=10, amount=25, flags=TransferFlags(pending=True))]
+        )[0]
+        self.assertEqual(pending.status, CreateTransferStatus.CREATED)
+        self.assertEqual(self.sm.pending_transfers[10].status, TransferPendingStatus.PENDING)
+        posted = self.sm.create_transfers(
+            [
+                Transfer(
+                    id=11,
+                    debit_account_id=1,
+                    credit_account_id=2,
+                    amount=25,
+                    pending_id=10,
+                    ledger=700,
+                    code=10,
+                    flags=TransferFlags(post_pending_transfer=True),
                 )
             ]
         )[0]
-        self.assertEqual(result.status, CreateTransferStatus.CREATED)
-        dr = self.sm.lookup_accounts([1])[0]
-        assert dr is not None
-        self.assertGreater(dr.debits_posted, dr.credits_posted)
+        self.assertEqual(posted.status, CreateTransferStatus.CREATED)
+        self.assertEqual(self.sm.pending_transfers[10].status, TransferPendingStatus.POSTED)
+        dr, cr = self.sm.lookup_accounts([1, 2])
+        assert dr is not None and cr is not None
+        self.assertEqual((dr.debits_pending, dr.debits_posted), (0, 25))
+        self.assertEqual((cr.credits_pending, cr.credits_posted), (0, 25))
+        self.assert_balanced()
+
+    def test_pending_post_partial(self) -> None:
+        self.sm.create_transfers(
+            [self.transfer(id=10, amount=25, flags=TransferFlags(pending=True))]
+        )
+        posted = self.sm.create_transfers(
+            [
+                Transfer(
+                    id=11,
+                    debit_account_id=1,
+                    credit_account_id=2,
+                    amount=10,
+                    pending_id=10,
+                    ledger=700,
+                    code=10,
+                    flags=TransferFlags(post_pending_transfer=True),
+                )
+            ]
+        )[0]
+        self.assertEqual(posted.status, CreateTransferStatus.CREATED)
+        dr, cr = self.sm.lookup_accounts([1, 2])
+        assert dr is not None and cr is not None
+        self.assertEqual((dr.debits_pending, dr.debits_posted), (0, 10))
+        self.assertEqual((cr.credits_pending, cr.credits_posted), (0, 10))
+        self.assert_balanced()
+
+    def test_pending_void(self) -> None:
+        self.sm.create_transfers(
+            [self.transfer(id=10, amount=25, flags=TransferFlags(pending=True))]
+        )
+        voided = self.sm.create_transfers(
+            [
+                Transfer(
+                    id=12,
+                    debit_account_id=1,
+                    credit_account_id=2,
+                    amount=0,
+                    pending_id=10,
+                    ledger=700,
+                    code=10,
+                    flags=TransferFlags(void_pending_transfer=True),
+                )
+            ]
+        )[0]
+        self.assertEqual(voided.status, CreateTransferStatus.CREATED)
+        self.assertEqual(self.sm.pending_transfers[10].status, TransferPendingStatus.VOIDED)
+        dr, cr = self.sm.lookup_accounts([1, 2])
+        assert dr is not None and cr is not None
+        self.assertEqual((dr.debits_pending, dr.debits_posted), (0, 0))
+        self.assertEqual((cr.credits_pending, cr.credits_posted), (0, 0))
+        self.assert_balanced()
+
+    def test_pending_expire(self) -> None:
+        self.sm.create_transfers(
+            [self.transfer(id=10, amount=25, timeout=1, flags=TransferFlags(pending=True))]
+        )
+        self.assertEqual(self.sm.expire_pending_transfers(now_ns=500_000_000), 0)
+        self.assertEqual(self.sm.expire_pending_transfers(now_ns=2_000_000_000), 1)
+        self.assertEqual(self.sm.pending_transfers[10].status, TransferPendingStatus.EXPIRED)
+        dr, cr = self.sm.lookup_accounts([1, 2])
+        assert dr is not None and cr is not None
+        self.assertEqual((dr.debits_pending, dr.debits_posted), (0, 0))
+        self.assertEqual((cr.credits_pending, cr.credits_posted), (0, 0))
+        self.assert_balanced()
+
+    def test_pending_errors(self) -> None:
+        self.sm.create_transfers(
+            [self.transfer(id=10, amount=25, flags=TransferFlags(pending=True))]
+        )
+        post = Transfer(
+            id=11,
+            debit_account_id=1,
+            credit_account_id=2,
+            amount=0,
+            pending_id=10,
+            ledger=700,
+            code=10,
+            flags=TransferFlags(post_pending_transfer=True),
+        )
+        too_large = self.sm.create_transfers(
+            [Transfer(**{**vars(post), "id": 99, "amount": 30})]
+        )[0]
+        self.assertEqual(too_large.status, CreateTransferStatus.EXCEEDS_PENDING_TRANSFER_AMOUNT)
+        first = self.sm.create_transfers([post])[0]
+        self.assertEqual(first.status, CreateTransferStatus.CREATED)
+        second = self.sm.create_transfers([post])[0]
+        self.assertEqual(second.status, CreateTransferStatus.EXISTS)
+        other_post = Transfer(**{**vars(post), "id": 12})
+        duplicate_post = self.sm.create_transfers([other_post])[0]
+        self.assertEqual(
+            duplicate_post.status, CreateTransferStatus.PENDING_TRANSFER_ALREADY_POSTED
+        )
 
     def test_transfer_validation(self) -> None:
         self.assertEqual(
